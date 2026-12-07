@@ -57,13 +57,19 @@ def block_catalog(frame, calibration, reference):
     return catalog
 
 
-def choose_block(frame, calibration, reference, target_index=None):
+def choose_block(frame, calibration, reference, target_index=None, target_pixel=None):
     catalog = block_catalog(frame, calibration, reference)
-    if target_index is not None:
-        target = next((entry for entry in catalog if entry["index"] == target_index), None)
+    if target_index is not None or target_pixel is not None:
+        if target_pixel is None:
+            target = next((entry for entry in catalog if entry["index"] == target_index), None)
+        else:
+            target = min(catalog, key=lambda entry: np.linalg.norm(np.subtract(entry["pixel"], target_pixel)),
+                         default=None)
+            if target is not None and np.linalg.norm(np.subtract(target["pixel"], target_pixel)) > 18:
+                target = None
         if target is None or target["reason"] is not None:
-            reason = target["reason"] if target else "becomes invisible"
-            raise RuntimeError(f"Cube {target_index} is unavailable: {reason}.")
+            reason = target["reason"] if target else "not visible near the requested location"
+            raise RuntimeError(f"The selected cube is unavailable: {reason}.")
     else:
         candidates = [entry for entry in catalog if entry["reason"] is None]
         if not candidates:
@@ -214,7 +220,10 @@ def main():
     parser.add_argument("--model", type=Path, default=MODEL)
     parser.add_argument("--port", default=DEFAULT_PORT)
     parser.add_argument("--execute", action="store_true")
-    parser.add_argument("--target", type=int, help="Cube index from a left-to-right camera scan")
+    selector = parser.add_mutually_exclusive_group()
+    selector.add_argument("--target", type=int, help="Cube index from a left-to-right camera scan")
+    selector.add_argument("--target-pixel", type=float, nargs=2, metavar=("U", "V"),
+                          help="Select near a cube's last observed overhead pixel")
     parser.add_argument("--list-targets", action="store_true")
     parser.add_argument("--bowl-rim-mm", type=float, help="Drop into the detected gray bowl after the verified lift")
     parser.add_argument("--bowl-reference", type=Path, help="Optional photo for tracking a partially visible rim")
@@ -240,7 +249,7 @@ def main():
         if args.list_targets:
             print(json.dumps(block_catalog(frame, calibration, reference), indent=2))
             return
-        pixel, target = choose_block(frame, calibration, reference, args.target)
+        pixel, target = choose_block(frame, calibration, reference, args.target, args.target_pixel)
         print(f"Selected cube at {pixel} px. Tool target {target.round(1).tolist()} mm.", flush=True)
         if args.execute:
             with powered_follower(args.port) as robot:
