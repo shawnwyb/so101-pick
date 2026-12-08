@@ -69,8 +69,10 @@ def block_feature(frame):
     contour = cv2.findNonZero((labels == label).astype(np.uint8))
     _, _, angle = cv2.minAreaRect(contour)
     angle = (angle + 45) % 90 - 45
-    if above is not None and abs(angle - above[1]) > 9:
-        return above
+    # A lone blob that passes every shape filter is the whole cube face. A
+    # disagreeing face edge is then a brightness boundary inside the face
+    # (shading or the top-face edge in perspective), not the jaw line, so the
+    # blob measurement wins and the edge is only used when no clean blob exists.
     return center, angle
 
 

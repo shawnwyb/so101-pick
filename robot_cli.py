@@ -23,7 +23,10 @@ ROOT = Path(__file__).resolve().parent
 SETUP = ROOT / ".cache" / "robot-cli"
 # Lift clear before sweeping. Keep the powered fold short of the elbow stop.
 LIFTED_FOLD_DEG = np.array([3.0, -93.0, 85.0, 53.0, 80.0])
-REST_JOINTS_DEG = np.array([3.0, -93.0, 85.0, 68.0, 80.0])
+# Parked high enough that normal settle error stays clear of the table and
+# contact limits. The previous 68° wrist fold settled into model-invalid
+# poses (tool ~10 mm), blocking the next pick's fold validation.
+REST_JOINTS_DEG = np.array([3.0, -90.0, 82.0, 60.0, 80.0])
 REST_TOLERANCE_DEG = 5.0
 EXIT_NOTICE = "CLI closed. Motor torque is unchanged."
 HELP = """scan        List visible cubes and their pickup status

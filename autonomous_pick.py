@@ -174,14 +174,26 @@ def grasp_and_verify(robot, model, reference, output):
         frame = camera_frame(WRIST_CAMERA, output / f"before-close-{attempt}.jpg")
         center, angle = block_feature(frame)
         error = center - aim
-        if np.all(np.abs(error) <= [18, 24]) and abs(angle) <= 12:
+        # The y window stays tight: grasps near the old 24 px edge held the
+        # cube off-center and jammed on lift-out (mo9h3oqg pick-01, -21.8 px),
+        # while corrected grasps near -10 px lift cleanly (v89ny_to pick-01).
+        if np.all(np.abs(error) <= [18, 16]) and abs(angle) <= 12:
             break
-        if attempt == 2 or abs(angle) > 12:
+        if attempt == 2:
             raise RuntimeError(f"Cube outside the tested grasp window: {error.round(1).tolist()} px.")
-        shift = correction_mm(reference["image_response_px_per_mm"], center, aim)
         _, _, point = measured_pose(robot, model, mujoco.MjData(model))
-        print(f"Rechecking the grasp after a {shift.round(1).tolist()} mm wrist correction.", flush=True)
         move_tool(robot, model, np.r_[point[:2], 40.0])
+        if abs(angle) > 12:
+            # The descent can rotate the view past the tested jaw angle (or the
+            # cube was brushed on the way down). Square at hover height, where
+            # the jaws are clear, then descend and measure again.
+            print(f"Squaring the jaws by {angle:.1f}° before rechecking the grasp.", flush=True)
+            square_jaws(robot, model, angle)
+            _, _, point = measured_pose(robot, model, mujoco.MjData(model))
+            move_tool(robot, model, np.r_[point[:2], reference["grasp_height_mm"]])
+            continue
+        shift = correction_mm(reference["image_response_px_per_mm"], center, aim)
+        print(f"Rechecking the grasp after a {shift.round(1).tolist()} mm wrist correction.", flush=True)
         move_tool(robot, model, np.r_[point[:2] + shift, 40.0])
         move_tool(robot, model, np.r_[point[:2] + shift, reference["grasp_height_mm"]])
     position, load = move_gripper(robot, 8, gentle=True)
