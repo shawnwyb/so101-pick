@@ -14,11 +14,10 @@ From this repo, with the calibrated follower powered and holding steady:
 
 - `scan` lists cubes and their pickup status.
 - `pick` picks one cube and folds the arm after a verified drop. Use `pick 2` to select cube 2.
-- `all` repeats for reachable cubes, then folds the arm.
 - `rest` folds the arm. `quit` exits the CLI.
-- `wake supported` enables torque and lifts clear from a supported fold.
-- `release supported` turns torque off after you support the wrist and forearm.
+- `wake` enables torque in place wherever the arm rests.
+- `release` turns torque off on every joint (support the arm first).
 
-**Shutdown.** Run `rest`, support the arm, then run `release supported`. `quit` leaves motor torque unchanged.
+**Shutdown.** Run `rest`, support the arm, then run `release`. `quit` leaves motor torque unchanged.
 
 Bench calibration is in `.cache/robot-cli/`. Run images are saved in `outputs/robot-cli/`. [Earlier experiment](baseline/README.md)
