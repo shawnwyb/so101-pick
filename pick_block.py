@@ -2,6 +2,7 @@
 
 from contextlib import contextmanager
 from pathlib import Path
+import sys
 import time
 import xml.etree.ElementTree as ET
 
@@ -10,7 +11,7 @@ import numpy as np
 from lerobot.robots.so_follower import SO101Follower, SO101FollowerConfig
 
 from preview_pick import ARM_JOINTS, solve_hover
-from run_hover import DEFAULT_PORT, prepare_start
+from run_hover import connect_holding_follower
 
 
 MODEL = Path(".cache/so101-model/so101_new_calib.xml")
@@ -46,21 +47,18 @@ def load_model(path, bowl=None):
 def powered_follower(port):
     robot = SO101Follower(SO101FollowerConfig(port=port, id="so101_follower", disable_torque_on_disconnect=False))
     bus = robot.bus
-    try:
-        bus.connect(handshake=False)
-        bus.set_baudrate(1_000_000)
-        starting = bus.sync_read("Present_Position", num_retry=2)
-        if set(bus.sync_read("Torque_Enable", normalize=False, num_retry=2).values()) != {1}:
-            raise RuntimeError("Start with the follower powered and holding a steady pose.")
-    finally:
-        if bus.is_connected:
-            bus.disconnect(disable_torque=False)
-
-    prepare_start(bus, {joint: starting[joint] for joint in ARM_JOINTS})
-    if not robot.is_connected:
-        raise RuntimeError("The follower lost its powered hold.")
+    connect_holding_follower(bus)
     try:
         yield robot
+    except (Exception, KeyboardInterrupt):
+        try:
+            moving = bus.sync_read("Moving", normalize=False, num_retry=2)
+            if any(moving.values()):
+                observation = robot.get_observation()
+                robot.send_action({f"{name}.pos": observation[f"{name}.pos"] for name in ARM_JOINTS})
+        except Exception as hold_error:
+            print(f"Could not confirm the arm stopped: {hold_error}", file=sys.stderr, flush=True)
+        raise
     finally:
         robot.disconnect()
 

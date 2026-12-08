@@ -1,22 +1,18 @@
-"""Select a reachable tabletop cube, pick it, and optionally drop it into the bowl."""
+"""Select and grasp a reachable tabletop cube using the two cameras."""
 
-import argparse
-import json
-from pathlib import Path
 import time
 
 import cv2
 import mujoco
 import numpy as np
 
-from bowl_drop import drop_held, leave_bowl, locate_bowl
 from detect_blocks import OVERHEAD_CAMERA, capture_frame, detect_block_instances
 from pick_block import (
-    EMPTY_CLOSE_PERCENT, GRASP_CONTACT_LOAD, MODEL, check_pose, load_model, measured_pose,
-    move_gripper, move_tool, powered_follower,
+    EMPTY_CLOSE_PERCENT, GRASP_CONTACT_LOAD, check_pose, measured_pose,
+    move_gripper, move_tool,
 )
 from preview_pick import ARM_JOINTS, solve_hover
-from run_hover import DEFAULT_PORT, move_segment
+from run_hover import move_segment
 from wrist_align import WRIST_CAMERA, block_feature, correction_mm
 
 
@@ -38,10 +34,8 @@ def block_catalog(frame, calibration, reference):
         right, forward = projected_position(transform, pixel) - old_projection
         tool = reference_tool + [forward, -right]
         reason = None
-        if cv2.pointPolygonTest(polygon, tuple(pixel), False) < 0 or not (
-            205 <= tool[0] <= 285 and abs(tool[1]) <= 125
-        ):
-            reason = "outside pickup area"
+        if cv2.pointPolygonTest(polygon, tuple(pixel), False) < 0:
+            reason = "outside camera calibration"
         elif block["touching"]:
             reason = "touching or ambiguous"
         catalog.append({"index": index, "pixel": pixel, "tool_mm": tool.tolist(), "reason": reason})
@@ -73,7 +67,7 @@ def choose_block(frame, calibration, reference, target_index=None, target_pixel=
     else:
         candidates = [entry for entry in catalog if entry["reason"] is None]
         if not candidates:
-            raise RuntimeError("No cube with sufficient clearance is visible inside the pickup area.")
+            raise RuntimeError("No cube with sufficient clearance is visible in the calibrated camera view.")
         reference_tool = np.asarray(reference["tool_xy_mm"], dtype=float)
         target = min(candidates, key=lambda entry: np.linalg.norm(entry["tool_mm"] - reference_tool))
     return target["pixel"], np.asarray(target["tool_mm"])
@@ -164,13 +158,8 @@ def move_to_pickup_hover(robot, model, target_xy):
 
 
 def approach(robot, model, target_xy, reference, output):
-    if target_xy is not None:
-        move_gripper(robot, 39)
-        move_to_pickup_hover(robot, model, target_xy)
-    else:
-        _, opening, point = measured_pose(robot, model, mujoco.MjData(model))
-        if not 34 <= point[2] <= 46 or opening < 32:
-            raise RuntimeError("Resume needs the open jaws at the pickup hover.")
+    move_gripper(robot, 39)
+    move_to_pickup_hover(robot, model, target_xy)
     align_at_hover(robot, model, reference, output)
     _, _, point = measured_pose(robot, model, mujoco.MjData(model))
     move_tool(robot, model, np.r_[point[:2], reference["grasp_height_mm"]])
@@ -210,65 +199,3 @@ def grasp_and_verify(robot, model, reference, output):
         raise RuntimeError(f"The cube did not stay in the same place in the wrist view ({similarity:.2f}).")
     camera_frame(OVERHEAD_CAMERA, output / "carry-overhead.jpg")
     print(f"Pickup verified across the lift and sideways move ({similarity:.2f} wrist-image match).", flush=True)
-
-
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--calibration", type=Path, required=True)
-    parser.add_argument("--reference", type=Path, required=True)
-    parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--model", type=Path, default=MODEL)
-    parser.add_argument("--port", default=DEFAULT_PORT)
-    parser.add_argument("--execute", action="store_true")
-    selector = parser.add_mutually_exclusive_group()
-    selector.add_argument("--target", type=int, help="Cube index from a left-to-right camera scan")
-    selector.add_argument("--target-pixel", type=float, nargs=2, metavar=("U", "V"),
-                          help="Select near a cube's last observed overhead pixel")
-    parser.add_argument("--list-targets", action="store_true")
-    parser.add_argument("--bowl-rim-mm", type=float, help="Drop into the detected gray bowl after the verified lift")
-    parser.add_argument("--bowl-reference", type=Path, help="Optional photo for tracking a partially visible rim")
-    resume = parser.add_mutually_exclusive_group()
-    resume.add_argument("--resume-alignment", action="store_true")
-    resume.add_argument("--resume-grasp", action="store_true")
-    args = parser.parse_args()
-    try:
-        if args.bowl_rim_mm is not None and not 30 <= args.bowl_rim_mm <= 130:
-            raise ValueError("Rim height is outside the supported bench range.")
-        calibration = json.loads(args.calibration.read_text())
-        reference = json.loads(args.reference.read_text())
-        bowl_reference = cv2.imread(str(args.bowl_reference)) if args.bowl_reference else None
-        if args.bowl_reference and bowl_reference is None:
-            raise ValueError("Could not read the bowl reference photo.")
-        args.output.mkdir(parents=True, exist_ok=True)
-        if args.resume_alignment or args.resume_grasp:
-            frame = cv2.imread(str(args.output / "selection.jpg"))
-            if frame is None:
-                raise RuntimeError("No saved overhead selection to resume.")
-        else:
-            frame = camera_frame(OVERHEAD_CAMERA, args.output / "selection.jpg")
-        if args.list_targets:
-            print(json.dumps(block_catalog(frame, calibration, reference), indent=2))
-            return
-        pixel, target = choose_block(frame, calibration, reference, args.target, args.target_pixel)
-        print(f"Selected cube at {pixel} px. Tool target {target.round(1).tolist()} mm.", flush=True)
-        if args.execute:
-            with powered_follower(args.port) as robot:
-                model = load_model(args.model)
-                if args.bowl_rim_mm is not None and not (args.resume_alignment or args.resume_grasp):
-                    pivot = model.body("shoulder").pos[:2] * 1000
-                    bowl = locate_bowl(frame, calibration, args.bowl_rim_mm, pivot, bowl_reference)
-                    leave_bowl(robot, args.model, bowl, target)
-                if not args.resume_grasp:
-                    approach(robot, model, None if args.resume_alignment else target, reference, args.output)
-                grasp_and_verify(robot, model, reference, args.output)
-                if args.bowl_rim_mm is not None:
-                    drop_held(
-                        robot, args.model, calibration, args.bowl_rim_mm, args.output / "bowl",
-                        reference_frame=bowl_reference,
-                    )
-    except (OSError, KeyError, RuntimeError, ValueError) as error:
-        parser.exit(1, f"Pickup stopped: {error}\n")
-
-
-if __name__ == "__main__":
-    main()

@@ -1,8 +1,6 @@
 """Locate the gray bowl in the overhead image and release a held cube inside."""
 
-import argparse
 import json
-from pathlib import Path
 import time
 
 import cv2
@@ -10,9 +8,9 @@ import mujoco
 import numpy as np
 
 from detect_blocks import OVERHEAD_CAMERA, capture_frame, detect_blocks
-from pick_block import MODEL, check_pose, load_model, measured_pose, move_gripper, powered_follower
+from pick_block import check_pose, load_model, measured_pose, move_gripper
 from preview_pick import ARM_JOINTS, solve_hover
-from run_hover import DEFAULT_PORT, move_segment
+from run_hover import move_segment
 from wrist_align import WRIST_CAMERA
 
 
@@ -315,7 +313,7 @@ def release_over_bowl(robot, point, image, calibration, bowl, pivot, output):
     print(f"Drop verified inside the bowl in the {view} camera at {np.round(pixel, 1).tolist()} px.", flush=True)
 
 
-def drop_held(robot, model_path, calibration, rim_mm, output, approach_only=False, reference_frame=None):
+def drop_held(robot, model_path, calibration, rim_mm, output, *, reference_frame=None):
     output.mkdir(parents=True, exist_ok=True)
     pivot = load_model(model_path).body("shoulder").pos[:2] * 1000
     image = save_frame(OVERHEAD_CAMERA, output / "before-overhead.jpg")
@@ -335,52 +333,6 @@ def drop_held(robot, model_path, calibration, rim_mm, output, approach_only=Fals
         for goal in poses:
             move_segment(robot, dict(zip(ARM_JOINTS, last)), dict(zip(ARM_JOINTS, goal)), settle_limit=5)
             last, _, point = measured_pose(robot, model, mujoco.MjData(model))
-        if approach_only:
-            wrist = save_frame(WRIST_CAMERA, output / "over-bowl.jpg")
-            wrist_opening(wrist)
-            print(f"At the bowl: {point.round(1).tolist()} mm.", flush=True)
-            return
         release_over_bowl(robot, point, image, calibration, bowl, pivot, output)
     finally:
         bus.sync_write("Goal_Velocity", speeds, normalize=False, num_retry=1)
-
-
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--calibration", type=Path, required=True)
-    parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--rim-mm", type=float, required=True)
-    parser.add_argument("--model", type=Path, default=MODEL)
-    parser.add_argument("--port", default=DEFAULT_PORT)
-    parser.add_argument("--execute", action="store_true")
-    stage = parser.add_mutually_exclusive_group()
-    stage.add_argument("--approach-only", action="store_true")
-    stage.add_argument("--release-held", action="store_true")
-    args = parser.parse_args()
-    try:
-        if not 30 <= args.rim_mm <= 130:
-            raise ValueError("Rim height is outside the supported bench range.")
-        calibration = json.loads(args.calibration.read_text())
-        args.output.mkdir(parents=True, exist_ok=True)
-        if args.execute:
-            with powered_follower(args.port) as robot:
-                if args.release_held:
-                    model = load_model(args.model)
-                    pivot = model.body("shoulder").pos[:2] * 1000
-                    _, _, point = measured_pose(robot, model, mujoco.MjData(model))
-                    image = save_frame(OVERHEAD_CAMERA, args.output / "before-release-overhead.jpg")
-                    bowl = detect_bowl(image, calibration, args.rim_mm, pivot)
-                    release_over_bowl(robot, point, image, calibration, bowl, pivot, args.output)
-                else:
-                    drop_held(robot, args.model, calibration, args.rim_mm, args.output, args.approach_only)
-        else:
-            model = load_model(args.model)
-            image = save_frame(OVERHEAD_CAMERA, args.output / "before-overhead.jpg")
-            pivot = model.body("shoulder").pos[:2] * 1000
-            print(json.dumps(detect_bowl(image, calibration, args.rim_mm, pivot)))
-    except (OSError, ValueError, KeyError, RuntimeError) as error:
-        parser.exit(1, f"Bowl drop stopped: {error}\n")
-
-
-if __name__ == "__main__":
-    main()

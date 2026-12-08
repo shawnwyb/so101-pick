@@ -7,13 +7,11 @@ import time
 DEFAULT_PORT = "/dev/serial/by-id/usb-1a86_USB_Single_Serial_5C82108970-if00"
 JOINTS = ("shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll")
 TRACKING_LIMIT_DEG = 4.0
-START_LIMIT_DEG = 1.0
 HOLD_LIMIT_DEG = 8.0
 SETTLE_LIMIT_DEG = 2.0
 WAYPOINT_SPACING_DEG = 6.0
 WAYPOINT_TOLERANCE_DEG = 6.0
 MAX_COMMAND_LEAD_DEG = WAYPOINT_SPACING_DEG + WAYPOINT_TOLERANCE_DEG
-GOAL_SPEED_TICKS_PER_SECOND = 75
 WAYPOINT_TIMEOUT_SECONDS = 3.0
 
 
@@ -55,39 +53,29 @@ def move_segment(robot, start, goal, settle_limit=SETTLE_LIMIT_DEG):
             time.sleep(0.1)
 
 
-
-def prepare_start(bus, expected):
-    # Avoid re-running follower setup while an already configured arm is holding.
-    reuse_connection = False
+def connect_holding_follower(bus):
+    """Open a configured follower without cycling its holding torque."""
     try:
         bus.connect(handshake=False)
         bus.set_baudrate(1_000_000)
+        torque = set(bus.sync_read("Torque_Enable", normalize=False, num_retry=2).values())
+        if torque == {0}:
+            raise RuntimeError("Motor torque is off. Use wake supported from the supported fold.")
+        if torque != {1}:
+            raise RuntimeError("The motors disagree on whether torque is enabled.")
         if not bus.is_calibrated:
             raise RuntimeError("Follower calibration differs from its motor registers.")
         actual = bus.sync_read("Present_Position", num_retry=2)
-        if tracking_error(actual, expected) > START_LIMIT_DEG:
-            raise RuntimeError("The arm has moved since this path was checked.")
-        torque = set(bus.sync_read("Torque_Enable", normalize=False, num_retry=2).values())
-        if torque not in ({0}, {1}):
-            raise RuntimeError("The motors disagree on whether torque is enabled.")
         if any(bus.sync_read("Operating_Mode", normalize=False, num_retry=2).values()):
             raise RuntimeError("A motor is outside position mode.")
-        if torque == {1}:
-            goal = bus.sync_read("Goal_Position", num_retry=2)
-            moving = bus.sync_read("Moving", normalize=False, num_retry=2)
-            if any(moving.values()) or tracking_error(actual, goal) > HOLD_LIMIT_DEG:
-                raise RuntimeError("The arm must settle at its hold position before restarting.")
-            acceleration = bus.sync_read("Acceleration", normalize=False, num_retry=2)
-            if set(acceleration.values()) != {254}:
-                raise RuntimeError("The powered follower has not completed normal motor setup.")
-            reuse_connection = True
-            return
-
-        # Preload hold targets before a cold follower connection enables torque.
-        raw = bus.sync_read("Present_Position", normalize=False, num_retry=2)
-        bus.sync_write("Goal_Position", raw, normalize=False, num_retry=1)
-        if bus.sync_read("Goal_Position", normalize=False, num_retry=2) != raw:
-            raise RuntimeError("Could not preload the current positions.")
-    finally:
-        if bus.is_connected and not reuse_connection:
+        goal = bus.sync_read("Goal_Position", num_retry=2)
+        moving = bus.sync_read("Moving", normalize=False, num_retry=2)
+        if any(moving.values()) or tracking_error(actual, {name: goal[name] for name in JOINTS}) > HOLD_LIMIT_DEG:
+            raise RuntimeError("The arm must settle at its hold position before restarting.")
+        acceleration = bus.sync_read("Acceleration", normalize=False, num_retry=2)
+        if set(acceleration.values()) != {254}:
+            raise RuntimeError("The powered follower has not completed normal motor setup.")
+    except (Exception, KeyboardInterrupt):
+        if bus.is_connected:
             bus.disconnect(disable_torque=False)
+        raise
