@@ -4,7 +4,6 @@ import argparse
 import json
 from pathlib import Path
 from tempfile import mkdtemp
-import time
 
 import cv2
 import mujoco
@@ -14,9 +13,9 @@ from lerobot.robots.so_follower import SO101Follower, SO101FollowerConfig
 from autonomous_pick import approach, block_catalog, camera_frame, choose_block, grasp_and_verify
 from bowl_drop import drop_held, leave_bowl, locate_bowl, safe_path
 from detect_blocks import OVERHEAD_CAMERA
-from pick_block import MODEL, check_pose, load_model, measured_pose, move_tool, powered_follower, set_model_pose
+from pick_block import MODEL, load_model, measured_pose, move_tool, powered_follower, set_model_pose
 from preview_pick import ARM_JOINTS
-from run_hover import DEFAULT_PORT, joint_positions, move_segment
+from run_hover import DEFAULT_PORT, joint_positions, move_segment, preload_hold_targets, release_all_torque, wake_allowed
 
 
 ROOT = Path(__file__).resolve().parent
@@ -31,10 +30,9 @@ REST_TOLERANCE_DEG = 5.0
 EXIT_NOTICE = "CLI closed. Motor torque is unchanged."
 HELP = """scan        List visible cubes and their pickup status
 pick [ID]   Pick one cube, verify the drop, and return to rest
-all         Rescan and pick until no reachable cubes remain, then rest
 rest        Lower to the folded position
-wake supported     Enable torque at the supported fold and lift clear
-release supported  Turn torque off after you support the arm
+wake        Enable torque in place wherever the arm rests
+release     Turn torque off on every joint (support the arm first)
 help        Show commands
 quit        Exit with motor torque unchanged"""
 
@@ -71,38 +69,15 @@ def rest(robot, model_path, bowl):
         leave_bowl(robot, model_path, bowl, rest_xy)
         q, gripper, point = measured_pose(robot, model, data)
         if point[2] < 38 and np.max(np.abs(q - LIFTED_FOLD_DEG)) > REST_TOLERANCE_DEG:
-            move_tool(robot, model, np.r_[point[:2], 47.0])
+            try:
+                move_tool(robot, model, np.r_[point[:2], 47.0])
+            except (RuntimeError, ValueError):
+                # Cartesian lifts need large joint moves from folded poses.
+                # The joint-space fold below is validated before it moves.
+                print("Direct lift blocked; folding in joint space.", flush=True)
         move_fold(robot, model, bowl, LIFTED_FOLD_DEG)
     point = move_fold(robot, model, bowl, REST_JOINTS_DEG)
     print(f"At folded rest with torque on. Tool height {point[2]:.1f} mm.")
-
-
-def wake_target(model, start, gripper):
-    """Lift away from the folded end stop before moving across the table."""
-    data = mujoco.MjData(model)
-    goal = start.copy()
-    goal[2] = min(start[2], 82.0)
-    goal[3] = min(start[3], LIFTED_FOLD_DEG[3])
-    prior_overlap = np.inf
-    prior_height = -np.inf
-    for fraction in np.linspace(0, 1, 80):
-        height = set_model_pose(model, data, start + fraction * (goal - start), gripper)[2]
-        overlap = 0.0
-        for contact in data.contact:
-            if contact.dist >= -0.001:
-                continue
-            bodies = {
-                model.body(model.geom_bodyid[geom]).name for geom in contact.geom
-            }
-            if bodies != {"shoulder", "lower_arm"}:
-                raise RuntimeError("The folded lift would hit another part of the arm or bench.")
-            overlap = max(overlap, -contact.dist)
-        if overlap > prior_overlap + .00005 or height < prior_height - .2:
-            raise RuntimeError("The folded lift would increase interference or lower the wrist.")
-        prior_overlap, prior_height = overlap, height
-    if prior_overlap or prior_height < 38:
-        raise RuntimeError("The arm cannot clear the folded pose from here.")
-    return goal
 
 
 class Bench:
@@ -145,15 +120,7 @@ class Bench:
         self.last_scan = None
 
     def release(self):
-        with powered_follower(self.args.port) as robot:
-            bus = robot.bus
-            bus.sync_write("Torque_Enable", dict.fromkeys(bus.motors, 0), normalize=False, num_retry=1)
-            torque = bus.sync_read("Torque_Enable", normalize=False, num_retry=2)
-            if set(torque) != set(bus.motors) or any(torque.values()):
-                raise RuntimeError("Could not confirm torque was released on every joint.")
-        print("Torque is off on all six joints.")
-
-    def wake(self):
+        """Turn torque off on every joint, from any state, without moving."""
         robot = SO101Follower(
             SO101FollowerConfig(port=self.args.port, id="so101_follower", disable_torque_on_disconnect=False)
         )
@@ -161,28 +128,28 @@ class Bench:
         try:
             bus.connect(handshake=False)
             bus.set_baudrate(1_000_000)
-            torque = set(bus.sync_read("Torque_Enable", normalize=False, num_retry=2).values())
-            if torque == {1}:
+            if release_all_torque(bus):
+                print("Torque is off on all six joints.")
+            else:
+                print("Torque is already off on all six joints.")
+        finally:
+            if bus.is_connected:
+                bus.disconnect(disable_torque=False)
+
+    def wake(self):
+        """Enable torque in place wherever the stationary arm rests."""
+        robot = SO101Follower(
+            SO101FollowerConfig(port=self.args.port, id="so101_follower", disable_torque_on_disconnect=False)
+        )
+        bus = robot.bus
+        try:
+            bus.connect(handshake=False)
+            bus.set_baudrate(1_000_000)
+            if wake_allowed(bus):
                 print("Torque is already on.")
                 return
-            if torque != {0} or not bus.is_calibrated:
-                raise RuntimeError("Wake requires all motors off and matching calibration.")
-            raw = bus.sync_read("Present_Position", normalize=False, num_retry=2)
-            time.sleep(.25)
-            if bus.sync_read("Present_Position", normalize=False, num_retry=2) != raw:
-                raise RuntimeError("The arm is moving. Leave it stationary on its support.")
-            start, gripper, _ = measured_pose(robot, self.model, mujoco.MjData(self.model))
-            folded = [REST_JOINTS_DEG]
-            manual_path = SETUP / "manual-rest.json"
-            if manual_path.is_file():
-                manual = json.loads(manual_path.read_text())["joints"]
-                folded.append(np.array([manual[name] for name in ARM_JOINTS]))
-            if all(np.max(np.abs(start - pose)) > REST_TOLERANCE_DEG for pose in folded):
-                raise RuntimeError("Wake requires the arm to be in its supported folded position.")
-            goal = wake_target(self.model, start, gripper)
-            bus.sync_write("Goal_Position", raw, normalize=False, num_retry=1)
-            if bus.sync_read("Goal_Position", normalize=False, num_retry=2) != raw:
-                raise RuntimeError("Could not preload the current joint positions.")
+            start, _, _ = measured_pose(robot, self.model, mujoco.MjData(self.model))
+            preload_hold_targets(bus)
         finally:
             if bus.is_connected:
                 bus.disconnect(disable_torque=False)
@@ -192,17 +159,8 @@ class Bench:
             actual = joint_positions(robot)
             if max(abs(actual[name] - start[i]) for i, name in enumerate(ARM_JOINTS)) > 2:
                 raise RuntimeError("The arm shifted during wake.")
-            speeds = bus.sync_read("Goal_Velocity", list(ARM_JOINTS), normalize=False, num_retry=2)
-            bus.sync_write("Goal_Velocity", dict.fromkeys(ARM_JOINTS, 60), normalize=False, num_retry=1)
-            try:
-                move_segment(robot, actual, dict(zip(ARM_JOINTS, goal)), settle_limit=5)
-            finally:
-                bus.sync_write("Goal_Velocity", speeds, normalize=False, num_retry=1)
-            joints, jaw, height = measured_pose(robot, self.model, mujoco.MjData(self.model))
-            check_pose(self.model, mujoco.MjData(self.model), joints, jaw)
-            if height[2] < 34:
-                raise RuntimeError("The arm did not lift clear of its support.")
-            print("Torque is on and the arm is ready.")
+            _, _, point = measured_pose(robot, self.model, mujoco.MjData(self.model))
+            print(f"Torque is on and holding at tool height {point[2]:.1f} mm.")
         finally:
             if robot.is_connected:
                 robot.disconnect()
@@ -210,10 +168,10 @@ class Bench:
 
     def pickup(self, robot, frame, pixel, target, output):
         bowl = self.bowl(frame)
-        joints, _, _ = measured_pose(robot, self.model, mujoco.MjData(self.model))
-        if np.max(np.abs(joints - REST_JOINTS_DEG)) <= REST_TOLERANCE_DEG:
-            move_fold(robot, load_model(self.args.model, bowl), bowl, LIFTED_FOLD_DEG)
         leave_bowl(robot, self.args.model, bowl, target)
+        joints, _, point = measured_pose(robot, self.model, mujoco.MjData(self.model))
+        if np.max(np.abs(joints - REST_JOINTS_DEG)) <= REST_TOLERANCE_DEG or point[2] < 34:
+            move_fold(robot, load_model(self.args.model, bowl), bowl, LIFTED_FOLD_DEG)
         print(f"Picking cube at {pixel} px.", flush=True)
         approach(robot, self.model, target, self.reference, output)
         grasp_and_verify(robot, self.model, self.reference, output)
@@ -263,19 +221,14 @@ class Bench:
             if number is not None and number < 1:
                 raise ValueError("Use a positive cube ID from scan.")
             self.pick(number)
-        elif command in ("wake", "release"):
-            if values != ["supported"]:
-                raise ValueError(f"Support the arm, clear your hands, then enter {command} supported.")
-            if command == "wake":
-                self.wake()
-            else:
-                self.release()
+        elif command == "wake" and not values:
+            self.wake()
+        elif command == "release" and not values:
+            self.release()
         elif values:
             raise ValueError("Use help to see command syntax.")
         elif command == "scan":
             self.scan()
-        elif command == "all":
-            self.pick(repeat=True)
         elif command == "rest":
             self.rest()
         elif command == "help":
