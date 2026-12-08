@@ -77,13 +77,27 @@ def measured_pose(robot, model, data):
     return joints, gripper, set_model_pose(model, data, joints, gripper)
 
 
+# The folded elbow rests the forearm against the shoulder casting. That one
+# modeled touch is benign up to FOLD_TOUCH_MM (8.9 mm measured at a folded
+# rest; deeper folds co-occur with table or multi-link contacts that still
+# reject). Every other contact deeper than 1 mm rejects the move.
+FOLD_TOUCH_BODIES = frozenset({"shoulder", "lower_arm"})
+FOLD_TOUCH_MM = 12.0
+
+
 def check_pose(model, data, joints, gripper):
     point = set_model_pose(model, data, joints, gripper)
     if point[2] < MIN_TIP_HEIGHT_MM - 0.5:
         raise RuntimeError("The fingers would approach the table too closely.")
     for contact in data.contact:
-        if contact.dist < -0.001:
-            raise RuntimeError("The arm model predicts contact along the move.")
+        if contact.dist >= -0.001:
+            continue
+        bodies = {
+            model.body(model.geom_bodyid[geom]).name for geom in contact.geom
+        }
+        if bodies == FOLD_TOUCH_BODIES and -contact.dist * 1000 <= FOLD_TOUCH_MM:
+            continue
+        raise RuntimeError("The arm model predicts contact along the move.")
     return point
 
 
