@@ -13,6 +13,7 @@ WAYPOINT_SPACING_DEG = 6.0
 WAYPOINT_TOLERANCE_DEG = 6.0
 MAX_COMMAND_LEAD_DEG = WAYPOINT_SPACING_DEG + WAYPOINT_TOLERANCE_DEG
 WAYPOINT_TIMEOUT_SECONDS = 3.0
+STATIONARY_CHECK_SECONDS = 0.25
 
 
 def tracking_error(actual, expected):
@@ -53,6 +54,43 @@ def move_segment(robot, start, goal, settle_limit=SETTLE_LIMIT_DEG):
             time.sleep(0.1)
 
 
+def wake_allowed(bus):
+    """Return True when torque is already on, else validate a torque-off follower can wake."""
+    torque = set(bus.sync_read("Torque_Enable", normalize=False, num_retry=2).values())
+    if torque == {1}:
+        return True
+    if torque != {0} or not bus.is_calibrated:
+        raise RuntimeError("Wake requires all motors off and matching calibration.")
+    return False
+
+
+def preload_hold_targets(bus):
+    """Preload the present positions as hold goals so wake holds in place.
+
+    Confirms the torque-off arm is stationary first; enabling torque then
+    holds the current pose instead of jumping toward a stale goal.
+    """
+    raw = bus.sync_read("Present_Position", normalize=False, num_retry=2)
+    time.sleep(STATIONARY_CHECK_SECONDS)
+    if bus.sync_read("Present_Position", normalize=False, num_retry=2) != raw:
+        raise RuntimeError("The arm is moving. Leave it stationary with your hands clear.")
+    bus.sync_write("Goal_Position", raw, normalize=False, num_retry=1)
+    if bus.sync_read("Goal_Position", normalize=False, num_retry=2) != raw:
+        raise RuntimeError("Could not preload the current joint positions.")
+    return raw
+
+
+def release_all_torque(bus):
+    """Disable torque on every motor. Returns False when already off."""
+    if not any(bus.sync_read("Torque_Enable", normalize=False, num_retry=2).values()):
+        return False
+    bus.sync_write("Torque_Enable", dict.fromkeys(bus.motors, 0), normalize=False, num_retry=1)
+    torque = bus.sync_read("Torque_Enable", normalize=False, num_retry=2)
+    if set(torque) != set(bus.motors) or any(torque.values()):
+        raise RuntimeError("Could not confirm torque was released on every joint.")
+    return True
+
+
 def connect_holding_follower(bus):
     """Open a configured follower without cycling its holding torque."""
     try:
@@ -60,7 +98,7 @@ def connect_holding_follower(bus):
         bus.set_baudrate(1_000_000)
         torque = set(bus.sync_read("Torque_Enable", normalize=False, num_retry=2).values())
         if torque == {0}:
-            raise RuntimeError("Motor torque is off. Use wake supported from the supported fold.")
+            raise RuntimeError("Motor torque is off. Use wake to enable torque in place.")
         if torque != {1}:
             raise RuntimeError("The motors disagree on whether torque is enabled.")
         if not bus.is_calibrated:
